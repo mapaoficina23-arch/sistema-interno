@@ -1058,9 +1058,12 @@ input[type=date]:disabled{opacity:.7}
     persistTimer = setTimeout(function(){
       try { localStorage.setItem(KEY, JSON.stringify({state:state})); } catch(e){}
       if(fbDb && fbAuth && fbAuth.currentUser){
-        archiveOldWeeksAndKeepThreeWeeks(false);
+        if(typeof archiveOldWeeksAndKeepThreeWeeks === 'function'){
+          archiveOldWeeksAndKeepThreeWeeks(false);
+        }
+        var cleanState = JSON.parse(JSON.stringify(state));
         fbDb.collection('mapa').doc('estado_atual').set({
-          state: state,
+          state: cleanState,
           atualizadoEm: new Date()
         }).catch(function(erro){
           console.error('Erro ao salvar na nuvem:', erro);
