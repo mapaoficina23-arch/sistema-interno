@@ -1068,7 +1068,52 @@ input[type=date]:disabled{opacity:.7}
   }
 
   var persistTimer = null;
+ function sanitizeForFirestore(val){
+    if(val === undefined) return null;
+    if(val === null || typeof val !== 'object') return val;
+    if(val instanceof Date) return val;
+    if(Array.isArray(val)){
+      return val.map(function(item){
+        var s = sanitizeForFirestore(item);
+        return s === undefined ? null : s;
+      });
+    }
+    var out = {};
+    Object.keys(val).forEach(function(k){
+      var v = val[k];
+      if(v === undefined) return;
+      out[k] = sanitizeForFirestore(v);
+    });
+    return out;
+  }
+
+  var persistTimer = null;
   function persist(){
+    try { saveDay(); } catch(e){}
+    if(applyingRemote) return;
+    trackHistory();
+    if(shared){ scheduleRemote(); return; }
+    clearTimeout(persistTimer);
+    persistTimer = setTimeout(function(){
+      try { localStorage.setItem(KEY, JSON.stringify({state:state})); } catch(e){}
+      if(fbDb && fbAuth && fbAuth.currentUser){
+        try {
+          if(typeof archiveOldWeeksAndKeepThreeWeeks === 'function'){
+            archiveOldWeeksAndKeepThreeWeeks(false);
+          }
+          var cleanState = sanitizeForFirestore(state);
+          fbDb.collection('mapa').doc('estado_atual').set({
+            state: cleanState,
+            atualizadoEm: new Date()
+          }).catch(function(erro){
+            console.error('Erro ao salvar na nuvem:', erro);
+          });
+        } catch(err){
+          console.error('Erro ao preparar dados para o Firestore:', err);
+        }
+      }
+    }, 300);
+  }
     try { saveDay(); } catch(e){}
     if(applyingRemote) return;
     trackHistory();
