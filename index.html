@@ -1048,27 +1048,7 @@ input[type=date]:disabled{opacity:.7}
   function saveUi(){
     try { localStorage.setItem(UIKEY, JSON.stringify({day:state.day, mode:'plan', zoom:zoom, embarcacao:lastEmbarcacao, summaryEmb:summaryEmb})); } catch(e){}
   }
-  function sanitizeForFirestore(val){
-    if(val === undefined) return null;
-    if(val === null || typeof val !== 'object') return val;
-    if(val instanceof Date) return val;
-    if(Array.isArray(val)){
-      return val.map(function(item){
-        var s = sanitizeForFirestore(item);
-        return s === undefined ? null : s;
-      });
-    }
-    var out = {};
-    Object.keys(val).forEach(function(k){
-      var v = val[k];
-      if(v === undefined) return;
-      out[k] = sanitizeForFirestore(v);
-    });
-    return out;
-  }
-
-  var persistTimer = null;
- function sanitizeForFirestore(val){
+function sanitizeForFirestore(val){
     if(val === undefined) return null;
     if(val === null || typeof val !== 'object') return val;
     if(val instanceof Date) return val;
