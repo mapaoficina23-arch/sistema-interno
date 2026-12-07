@@ -4902,7 +4902,106 @@ input[type=date]:disabled{opacity:.7}
     if(!done){ try { done = document.execCommand('copy'); } catch(e){} }
     msg(done ? 'Tabela copiada.' : 'Selecione o texto e copie com Ctrl+C.');
   });
+/* ---------- janela de 3 semanas (domingo a sábado) + arquivo antigo (.json) ---------- */
+  function sundayOf(d){
+    var x = new Date(d.getFullYear(), d.getMonth(), d.getDate());
+    x.setDate(x.getDate() - x.getDay());
+    return x;
+  }
+  function addDaysDate(d, n){
+    var x = new Date(d.getFullYear(), d.getMonth(), d.getDate());
+    x.setDate(x.getDate() + n);
+    return x;
+  }
+  function threeWeeksWindow(refDateStr){
+    var ref = (/^\d{4}-\d{2}-\d{2}$/.test(String(refDateStr || ''))) ? parseISO(refDateStr) : new Date();
+    if(isNaN(ref.getTime())) ref = new Date();
+    var curSun = sundayOf(ref);
+    var prevSun = addDaysDate(curSun, -7);
+    var nextSat = addDaysDate(curSun, 13);
+    return {
+      minKey: isoDate(prevSun),
+      maxKey: isoDate(nextSat),
+      prevSunKey: isoDate(prevSun),
+      curSunKey: isoDate(curSun),
+      nextSunKey: isoDate(addDaysDate(curSun, 7))
+    };
+  }
+  function archiveOldWeeksAndKeepThreeWeeks(autoDownload){
+    if(!Array.isArray(state.dayKeys) || !state.dayKeys.length) return false;
+    var win = threeWeeksWindow(isoDate(new Date()));
+    var oldKeys = state.dayKeys.filter(function(k){ return k < win.minKey; });
+    var keptKeys = state.dayKeys.filter(function(k){ return k >= win.minKey && k <= win.maxKey; });
 
+    if(!oldKeys.length) return false;
+
+    var archivedDays = {};
+    var archivedOff = {};
+    var archivedHidden = {};
+    oldKeys.forEach(function(k){
+      var dKey = dk('plan', k);
+      if(state.days && state.days[dKey]) archivedDays[dKey] = clone(state.days[dKey]);
+      if(state.off && state.off[k]) archivedOff[k] = state.off[k];
+      if(state.hidden && state.hidden[k]) archivedHidden[k] = clone(state.hidden[k]);
+    });
+
+    if(autoDownload){
+      var archivePayload = {
+        archivedAt: new Date().toISOString(),
+        window: win,
+        state: {
+          schemaVersion: state.schemaVersion,
+          sectors: clone(state.sectors),
+          funcSectors: clone(state.funcSectors),
+          people: clone(state.people),
+          places: clone(state.places),
+          activities: clone(state.activities),
+          hh: state.hh,
+          embMap: clone(state.embMap),
+          dayKeys: oldKeys.slice(),
+          days: archivedDays,
+          off: archivedOff,
+          hidden: archivedHidden,
+          weekStart: oldKeys[0] || '',
+          day: oldKeys[oldKeys.length - 1] || '',
+          mode: 'plan'
+        }
+      };
+      var fname = 'mapa-alocacao-semanas-antigas-ate-' + oldKeys[oldKeys.length - 1] + '.json';
+      nativeDownload(fname, JSON.stringify(archivePayload, null, 2), 'application/json;charset=utf-8');
+    }
+
+    var nextDays = {};
+    keptKeys.forEach(function(k){
+      var dKey = dk('plan', k);
+      if(state.days && state.days[dKey]) nextDays[dKey] = state.days[dKey];
+    });
+    var nextOff = {};
+    Object.keys(state.off || {}).forEach(function(k){
+      if(keptKeys.indexOf(k) >= 0 && state.off[k]) nextOff[k] = true;
+    });
+    var nextHidden = {};
+    Object.keys(state.hidden || {}).forEach(function(k){
+      if(keptKeys.indexOf(k) >= 0 && state.hidden[k]) nextHidden[k] = state.hidden[k];
+    });
+
+    state.dayKeys = keptKeys;
+    state.days = nextDays;
+    state.off = nextOff;
+    state.hidden = nextHidden;
+
+    if(state.dayKeys.length){
+      if(state.dayKeys.indexOf(state.day) < 0){
+        state.day = (state.dayKeys.indexOf(win.curSunKey) >= 0) ? win.curSunKey : state.dayKeys[0];
+      }
+      state.weekStart = state.dayKeys[0];
+    } else {
+      state.day = '';
+      state.weekStart = '';
+    }
+    syncDays();
+    return true;
+  }
   /* ---------- início ---------- */
   restore();
   loadLocalCatalog();
