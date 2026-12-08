@@ -4654,12 +4654,6 @@ $('iwPasteBtn').addEventListener('click', async function(){
     renderIwInfo();
     refresh();
   });
-    if(readOnly) return;
-    var m = parseEmbText(e.target.value);
-    state.embMap = Object.keys(m).length ? m : Object.assign({}, EMB_DEFAULT);
-    renderIwInfo();
-    refresh();
-  });
   $('cfSearch').addEventListener('input', function(){ var p = (selected && selected.type === 'person') ? findSel() : null; if(p) fillConfList(p); });
   $('cfEmb').addEventListener('change', function(){ var p = (selected && selected.type === 'person') ? findSel() : null; if(p) fillConfList(p); });
   $('cfList').addEventListener('change', function(e){ applyConf(e.target.value); });
