@@ -549,10 +549,13 @@ input[type=date]:disabled{opacity:.7}
 
       <section class="edit-only">
         <h2>Base do SAP (IW49)</h2>
-        <label class="lb" for="iwFile">Arquivo .xlsx ou .csv exportado do IW49</label>
-        <input type="file" id="iwFile" accept=".xlsx,.xlsm,.csv,.tsv,.txt">
-        <div class="field" id="iwSheetRow" hidden>
-          <select id="iwSheet" aria-label="Aba do arquivo"></select>
+        <p class="msg" style="margin-top:0">Copie a tabela no Google Planilhas ou Excel (com o cabeçalho) e cole abaixo.</p>
+        <div class="btns" style="margin-bottom:8px">
+          <button class="btn primary block" id="iwPasteBtn" type="button">📋 Colar dados da planilha</button>
+        </div>
+        <textarea id="iwPasteBox" placeholder="Cole aqui com Ctrl+V (ou clique em 'Colar dados da planilha')…" aria-label="Colar dados do IW49"></textarea>
+        <div class="btns" style="margin-top:8px;margin-bottom:6px">
+          <button class="btn block" id="iwApplyPasteBtn" type="button">Salvar base colada na nuvem</button>
         </div>
         <p class="msg" id="iwMsg"></p>
         <details class="emb">
@@ -666,6 +669,19 @@ input[type=date]:disabled{opacity:.7}
   </form>
 </dialog>
 
+  <dialog id="iwPasteDlg" class="dlg">
+  <form method="dialog" id="iwPasteForm">
+    <h2>Colar base do IW49</h2>
+    <p>Selecione as linhas no Google Planilhas ou Excel (incluindo o cabeçalho), aperte <b>Ctrl+C</b> e cole aqui embaixo.</p>
+    <label class="lb" for="iwPasteModalText">Dados copiados da planilha</label>
+    <textarea id="iwPasteModalText" placeholder="Cole com Ctrl+V aqui…" autocomplete="off"></textarea>
+    <p class="msg" id="iwPasteModalMsg"></p>
+    <div class="btns" style="flex-direction:row">
+      <button class="btn" id="iwPasteCancel" type="button">Cancelar</button>
+      <button class="btn primary" id="iwPasteConfirm" type="submit">Importar base</button>
+    </div>
+  </form>
+</dialog>
 <dialog id="exportDlg" class="dlg">
   <form method="dialog" id="exportForm">
     <h2>Copiar para o Google Planilhas</h2>
@@ -1368,6 +1384,7 @@ function sanitizeForFirestore(val){
       else renderSelection();
       setSync();
       startRealtimeSync();
+      startIwCloudSync();
     });
   }
   async function initShared(){
@@ -1392,8 +1409,10 @@ function sanitizeForFirestore(val){
   }
 
   /* ---------- base do SAP (IW49) ---------- */
-  var CATKEY = 'mapa-alocacao-iw49-v1';
-  var catalog = null, catIdx = {}, lastConf = null, iwBook = null;
+var CATKEY = 'mapa-alocacao-iw49-v1';
+  var CAT_VER_KEY = 'mapa-alocacao-iw49-ver-v1';
+  var IW_CHUNK_SIZE = 1800;
+  var catalog = null, catIdx = {}, lastConf = null, iwSyncing = false;
   function norm(s){ return String(s == null ? '' : s).normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]/g, ''); }
   function wsOf(row){
     var rawCode = String(row && row.e != null ? row.e : '').trim().toUpperCase();
@@ -1427,124 +1446,38 @@ function sanitizeForFirestore(val){
       var cnt = {};
       catalog.rows.forEach(function(r){ var w = wsOf(r); cnt[w] = (cnt[w] || 0) + 1; });
       t = 'Base carregada: ' + catalog.rows.length + ' confirmações (' + Object.keys(cnt).sort().map(function(k){ return k + ': ' + cnt[k]; }).join(', ') + ')'
-        + (catalog.file ? ' – arquivo ' + catalog.file : '') + (catalog.at ? ', importado em ' + fmtDate(catalog.at) : '') + '.';
-    } else t = 'Nenhuma base importada ainda.';
+        + (catalog.at ? ' – atualizada em ' + fmtDate(catalog.at) : '') + '.';
+    } else if(iwSyncing){
+      t = 'Carregando base do IW49 da nuvem…';
+    } else {
+      t = 'Nenhuma base colada ainda.';
+    }
     $('iwMsg').textContent = t;
     $('embMap').value = embText();
   }
 
-  async function inflateRaw(u8){
-    var stream = new Blob([u8]).stream().pipeThrough(new DecompressionStream('deflate-raw'));
-    return new Uint8Array(await new Response(stream).arrayBuffer());
-  }
-  async function unzipEntries(buf, wanted){
-    var u8 = new Uint8Array(buf), dv = new DataView(buf), i = u8.length - 22;
-    while(i >= 0 && dv.getUint32(i, true) !== 0x06054b50) i--;
-    if(i < 0) throw new Error('O arquivo não parece ser um .xlsx válido.');
-    var total = dv.getUint16(i + 10, true), p = dv.getUint32(i + 16, true), out = {}, dec = new TextDecoder();
-    for(var n = 0; n < total; n++){
-      if(dv.getUint32(p, true) !== 0x02014b50) break;
-      var method = dv.getUint16(p + 10, true), csize = dv.getUint32(p + 20, true);
-      var nlen = dv.getUint16(p + 28, true), elen = dv.getUint16(p + 30, true), clen = dv.getUint16(p + 32, true), lho = dv.getUint32(p + 42, true);
-      var name = dec.decode(u8.subarray(p + 46, p + 46 + nlen));
-      p += 46 + nlen + elen + clen;
-      if(!wanted(name)) continue;
-      var ln = dv.getUint16(lho + 26, true), le = dv.getUint16(lho + 28, true), start = lho + 30 + ln + le;
-      var data = u8.subarray(start, start + csize);
-      out[name] = method === 0 ? data.slice() : await inflateRaw(data);
+  function parsePastedTable(text){
+    var raw = String(text == null ? '' : text).replace(/\r\n/g, '\n').replace(/\r/g, '\n').trim();
+    if(!raw) throw new Error('Cole as linhas da tabela antes de importar.');
+    var firstLine = raw.split('\n', 1)[0] || '';
+    var delim = '\t';
+    if(firstLine.indexOf('\t') < 0){
+      var sc = (firstLine.match(/;/g) || []).length;
+      var cm = (firstLine.match(/,/g) || []).length;
+      delim = sc >= cm ? ';' : ',';
     }
-    return out;
-  }
-  function xmlUnescape(s){
-    return String(s).replace(/&(#x?[0-9a-fA-F]+|amp|lt|gt|quot|apos);/g, function(m, e){
-      if(e === 'amp') return '&'; if(e === 'lt') return '<'; if(e === 'gt') return '>'; if(e === 'quot') return '"'; if(e === 'apos') return "'";
-      var cp = (e.charAt(1) === 'x' || e.charAt(1) === 'X') ? parseInt(e.slice(2), 16) : parseInt(e.slice(1), 10);
-      try { return String.fromCodePoint(cp); } catch(err){ return ''; }
-    });
-  }
-  function xattr(tag, name){
-    var m = new RegExp('(?:^|\\s)' + name.replace(':', '\\:') + '="([^"]*)"').exec(tag);
-    return m ? xmlUnescape(m[1]) : null;
-  }
-  function colIndexOf(ref){
-    var m = /^([A-Z]+)/.exec(ref), t = m ? m[1] : 'A', n = 0;
-    for(var i = 0; i < t.length; i++) n = n * 26 + (t.charCodeAt(i) - 64);
-    return n - 1;
-  }
-  function parseSharedStrings(xml){
-    var out = [], re = /<si(?:\s[^>]*)?\/>|<si(?:\s[^>]*)?>([\s\S]*?)<\/si>/g, m;
-    while((m = re.exec(xml))){
-      if(!m[1]){ out.push(''); continue; }
-      var t = '', body = m[1].replace(/<rPh\b[\s\S]*?<\/rPh>/g, ''), r2 = /<t\b[^>]*>([\s\S]*?)<\/t>/g, x;
-      while((x = r2.exec(body))) t += x[1];
-      out.push(xmlUnescape(t));
-    }
-    return out;
-  }
-  function parseSheetXml(xml, shared){
-    var rows = [], re = /<row\b[^>]*?(?:\/>|>([\s\S]*?)<\/row>)/g, m;
-    while((m = re.exec(xml))){
-      if(!m[1]) continue;
-      var head = m[0].slice(0, m[0].indexOf('>') + 1), rn = parseInt(xattr(head, 'r'), 10);
-      var row = [], cre = /<c\b([^>]*?)(?:\/>|>([\s\S]*?)<\/c>)/g, c;
-      while((c = cre.exec(m[1]))){
-        var tag = c[1], ref = xattr(tag, 'r'), t = xattr(tag, 't'), body = c[2] || '', val = null;
-        if(t === 'inlineStr'){ var im = /<t\b[^>]*>([\s\S]*?)<\/t>/.exec(body); val = im ? xmlUnescape(im[1]) : ''; }
-        else {
-          var vm = /<v>([\s\S]*?)<\/v>/.exec(body);
-          if(vm){
-            if(t === 's') val = shared[parseInt(vm[1], 10)];
-            else if(t === 'str' || t === 'e') val = xmlUnescape(vm[1]);
-            else if(t === 'b') val = vm[1] === '1';
-            else val = Number(vm[1]);
-          }
-        }
-        if(ref) row[colIndexOf(ref)] = val;
-      }
-      rows[(isNaN(rn) ? rows.length + 1 : rn) - 1] = row;
-    }
-    return rows;
-  }
-  async function openXlsx(buf){
-    var base = await unzipEntries(buf, function(n){ return n === 'xl/workbook.xml' || n === 'xl/_rels/workbook.xml.rels'; });
-    var dec = new TextDecoder();
-    if(!base['xl/workbook.xml']) throw new Error('O arquivo não parece ser um .xlsx válido.');
-    var wb = dec.decode(base['xl/workbook.xml']), rels = base['xl/_rels/workbook.xml.rels'] ? dec.decode(base['xl/_rels/workbook.xml.rels']) : '';
-    var target = {};
-    (rels.match(/<Relationship\b[^>]*>/g) || []).forEach(function(t){
-      var id = xattr(t, 'Id'), tg = xattr(t, 'Target') || '';
-      if(id) target[id] = tg.charAt(0) === '/' ? tg.slice(1) : 'xl/' + tg.replace(/^\.\//, '');
-    });
-    var sheets = [];
-    (wb.match(/<sheet\b[^>]*>/g) || []).forEach(function(t){
-      var name = xattr(t, 'name'), rid = xattr(t, 'r:id');
-      if(name && rid && target[rid]) sheets.push({name:name, path:target[rid]});
-    });
-    if(!sheets.length) throw new Error('Não encontrei abas neste arquivo.');
-    return {buf:buf, sheets:sheets};
-  }
-  async function readSheetRows(book, name){
-    var sh = book.sheets.filter(function(x){ return x.name === name; })[0];
-    if(!sh) throw new Error('Aba não encontrada.');
-    var parts = await unzipEntries(book.buf, function(n){ return n === sh.path || n === 'xl/sharedStrings.xml'; });
-    var dec = new TextDecoder();
-    var shared = parts['xl/sharedStrings.xml'] ? parseSharedStrings(dec.decode(parts['xl/sharedStrings.xml'])) : [];
-    if(!parts[sh.path]) throw new Error('Não consegui ler a aba "' + name + '".');
-    return parseSheetXml(dec.decode(parts[sh.path]), shared);
-  }
-  function parseCSV(text){
-    var first = text.split(/\r?\n/, 1)[0] || '';
-    var cnt = {';':(first.match(/;/g) || []).length, ',':(first.match(/,/g) || []).length, '\t':(first.match(/\t/g) || []).length};
-    var delim = Object.keys(cnt).sort(function(a, b){ return cnt[b] - cnt[a]; })[0];
-    if(!cnt[delim]) delim = ';';
     var rows = [], row = [], cur = '', q = false;
-    for(var i = 0; i < text.length; i++){
-      var ch = text.charAt(i);
-      if(q){ if(ch === '"'){ if(text.charAt(i + 1) === '"'){ cur += '"'; i++; } else q = false; } else cur += ch; }
-      else if(ch === '"') q = true;
+    for(var i = 0; i < raw.length; i++){
+      var ch = raw.charAt(i);
+      if(q){
+        if(ch === '"'){
+          if(raw.charAt(i + 1) === '"'){ cur += '"'; i++; }
+          else q = false;
+        } else cur += ch;
+      } else if(ch === '"') q = true;
       else if(ch === delim){ row.push(cur); cur = ''; }
       else if(ch === '\n'){ row.push(cur); rows.push(row); row = []; cur = ''; }
-      else if(ch !== '\r') cur += ch;
+      else cur += ch;
     }
     if(cur !== '' || row.length){ row.push(cur); rows.push(row); }
     return rows;
@@ -1559,14 +1492,14 @@ function sanitizeForFirestore(val){
     return isNaN(n) ? null : n;
   }
   function r1(n){ return Math.round(n * 10) / 10; }
-  function catalogFromRows(rows, fileName, sheetName){
+  function catalogFromRows(rows){
     var hi = -1, cols = null;
     for(var r = 0; r < Math.min(rows.length, 15); r++){
       var map = {};
       (rows[r] || []).forEach(function(v, i){ var k = norm(v); if(k && map[k] === undefined) map[k] = i; });
       if(map.confirmacao !== undefined && map.trabalho !== undefined){ hi = r; cols = map; break; }
     }
-    if(hi < 0) throw new Error('Não achei as colunas "Confirmação" e "Trabalho" nas primeiras linhas desta aba.');
+    if(hi < 0) throw new Error('Não achei as colunas "Confirmação" e "Trabalho". Confira se você copiou o cabeçalho da tabela.');
     function find(pred){ var k = Object.keys(cols).filter(pred)[0]; return k === undefined ? undefined : cols[k]; }
     var ix = {
       c:cols.confirmacao, o:cols.ordem, op:cols.operacao,
@@ -1594,8 +1527,14 @@ function sanitizeForFirestore(val){
         p:r1(p), r:r1(rr), s:r1(sd), st:text(row, ix.st), cw:text(row, ix.cw)
       });
     }
-    if(!out.length) throw new Error('Não encontrei confirmações com número nesta aba.');
-    return {at:new Date().toISOString(), file:fileName || '', sheet:sheetName || '', skipped:skipped, dup:dup, rows:out};
+    if(!out.length) throw new Error('Não encontrei nenhuma linha com número de confirmação.');
+    return {ver:newId('iw'), at:new Date().toISOString(), skipped:skipped, dup:dup, rows:out};
+  }
+  function saveLocalCatalog(c){
+    try {
+      localStorage.setItem(CATKEY, JSON.stringify(c));
+      if(c && c.ver) localStorage.setItem(CAT_VER_KEY, c.ver);
+    } catch(e){}
   }
   function loadLocalCatalog(){
     try {
@@ -1603,78 +1542,128 @@ function sanitizeForFirestore(val){
       if(raw){ var c = JSON.parse(raw); if(c && Array.isArray(c.rows)) setCatalog(c); }
     } catch(e){}
   }
-  async function saveCatalog(c){
-    if(!shared){ try { localStorage.setItem(CATKEY, JSON.stringify(c)); } catch(e){} return true; }
-    if(readOnly || !dbIw) return false;
-    var rows = c.rows, json = JSON.stringify(rows);
-    if(json.length > 240000){
-      rows = rows.map(function(r){ var x = Object.assign({}, r); delete x.cw; delete x.st; return x; }); json = JSON.stringify(rows);
+  async function saveCatalogCloud(c){
+    saveLocalCatalog(c);
+    if(!fbDb || !fbAuth || !fbAuth.currentUser || fbAuth.currentUser.isAnonymous){
+      return {ok:false, reason:'sem permissão de edição'};
     }
-    if(json.length > 240000){
-      rows = rows.map(function(r){ var x = Object.assign({}, r); delete x.w0; return x; }); json = JSON.stringify(rows);
+    var chunks = [];
+    for(var i = 0; i < c.rows.length; i += IW_CHUNK_SIZE){
+      chunks.push(c.rows.slice(i, i + IW_CHUNK_SIZE));
     }
-    if(json.length > 240000){ msg('A base do IW49 é grande demais para ficar compartilhada. Filtre linhas no arquivo e importe de novo.'); return false; }
-    try { await dbIw.set({at:c.at, file:c.file, sheet:c.sheet, skipped:c.skipped, dup:c.dup, json:json}); return true; }
-    catch(e){ msg('Não foi possível guardar a base compartilhada agora.'); return false; }
+    try {
+      for(var idx = 0; idx < chunks.length; idx++){
+        await fbDb.collection('mapa').doc('iw49_part_' + idx).set({
+          ver: c.ver,
+          part: idx,
+          rows: chunks[idx]
+        });
+      }
+      await fbDb.collection('mapa').doc('iw49_meta').set({
+        ver: c.ver,
+        at: c.at,
+        totalRows: c.rows.length,
+        parts: chunks.length,
+        skipped: c.skipped || 0,
+        dup: c.dup || 0,
+        atualizadoEm: new Date(),
+        atualizadoPor: fbAuth.currentUser.email || ''
+      });
+      return {ok:true};
+    } catch(e){
+      console.error('Erro ao salvar IW49 no Firestore:', e);
+      return {ok:false, reason:(e && e.message) || 'erro de rede/permissão'};
+    }
   }
-  function onIw(snap){
-    if(!snap.exists) return;
-    var d = snap.data() || {}, rows;
-    try { rows = JSON.parse(d.json); } catch(e){ return; }
-    setCatalog({at:d.at, file:d.file, sheet:d.sheet, skipped:d.skipped || 0, dup:d.dup || 0, rows:rows});
-    renderIwInfo();
-    applyingRemote = true; refresh(); applyingRemote = false;
+  async function fetchCatalogFromMeta(meta){
+    if(!fbDb || !meta || !meta.parts) return null;
+    var allRows = [];
+    for(var idx = 0; idx < meta.parts; idx++){
+      var snap = await fbDb.collection('mapa').doc('iw49_part_' + idx).get();
+      if(!snap.exists) return null;
+      var d = snap.data() || {};
+      if(Array.isArray(d.rows)) allRows = allRows.concat(d.rows);
+    }
+    return {
+      ver: meta.ver || '',
+      at: meta.at || '',
+      skipped: meta.skipped || 0,
+      dup: meta.dup || 0,
+      rows: allRows
+    };
   }
-  function bestSheet(names){
-    var exact = names.filter(function(n){ return /^iw49$/i.test(n.trim()); })[0];
-    if(exact) return exact;
-    var any = names.filter(function(n){ return /iw49/i.test(n) && !/att|atual/i.test(n); })[0];
-    return any || names[0];
+  var unsubIwMeta = null;
+  function startIwCloudSync(){
+    if(!fbDb || unsubIwMeta) return;
+    unsubIwMeta = fbDb.collection('mapa').doc('iw49_meta').onSnapshot(async function(doc){
+      if(!doc.exists){
+        iwSyncing = false;
+        renderIwInfo();
+        return;
+      }
+      var meta = doc.data() || {};
+      if(!meta.ver || !meta.parts) return;
+      var localVer = '';
+      try { localVer = localStorage.getItem(CAT_VER_KEY) || ''; } catch(e){}
+      if(catalog && catalog.ver === meta.ver && Array.isArray(catalog.rows) && catalog.rows.length){
+        iwSyncing = false;
+        renderIwInfo();
+        return;
+      }
+      if(!catalog && localVer === meta.ver){
+        loadLocalCatalog();
+        if(catalog && catalog.ver === meta.ver){
+          iwSyncing = false;
+          renderIwInfo();
+          refresh();
+          return;
+        }
+      }
+      iwSyncing = true;
+      renderIwInfo();
+      var full = await fetchCatalogFromMeta(meta);
+      iwSyncing = false;
+      if(full && Array.isArray(full.rows)){
+        var hadCatalog = !!(catalog && catalog.rows && catalog.rows.length);
+        setCatalog(full);
+        saveLocalCatalog(full);
+        renderIwInfo();
+        refresh();
+        if(hadCatalog) showToast('Base do IW49 atualizada (' + full.rows.length + ' confirmações).');
+      } else {
+        renderIwInfo();
+      }
+    }, function(err){
+      console.error('Erro ao escutar metadados do IW49:', err);
+      iwSyncing = false;
+      renderIwInfo();
+    });
   }
-  function tick(){ return new Promise(function(r){ setTimeout(r, 0); }); }
-  async function importSheet(sheetName, fileName){
-    $('iwMsg').textContent = 'Lendo "' + sheetName + '"…';
-    await tick();
-    var rows = iwBook.rows ? iwBook.rows : await readSheetRows(iwBook, sheetName);
-    var c = catalogFromRows(rows, fileName, sheetName);
+  async function applyPastedIwText(rawText){
+    if(readOnly){
+      showToast('Libere a edição com a senha para atualizar a base do IW49.');
+      return false;
+    }
+    var rows = parsePastedTable(rawText);
+    var c = catalogFromRows(rows);
     setCatalog(c);
-    var ok = await saveCatalog(c);
+    $('iwMsg').textContent = 'Salvando ' + c.rows.length + ' confirmações na nuvem…';
+    var res = await saveCatalogCloud(c);
     renderIwInfo();
+    refresh();
     var cnt = {};
     c.rows.forEach(function(r){ var w = wsOf(r); cnt[w] = (cnt[w] || 0) + 1; });
-    $('iwMsg').textContent = 'Importadas ' + c.rows.length + ' confirmações (' + Object.keys(cnt).sort().map(function(k){ return k + ': ' + cnt[k]; }).join(', ') + ')'
-      + (c.skipped ? '; ' + c.skipped + ' linhas sem número de confirmação foram ignoradas' : '')
-      + (c.dup ? '; ' + c.dup + ' repetida(s) ignorada(s)' : '') + '.' + (ok ? '' : ' (não ficou compartilhada)');
-    refresh();
-  }
-  async function handleIwFile(file){
-    if(!file || readOnly) return;
-    iwBook = null; $('iwSheetRow').hidden = true;
-    try {
-      var lower = file.name.toLowerCase();
-      if(/\.(xlsx|xlsm)$/.test(lower)){
-        if(typeof DecompressionStream === 'undefined') throw new Error('Este navegador não consegue abrir .xlsx. Exporte a aba como .csv e tente de novo.');
-        iwBook = await openXlsx(await file.arrayBuffer());
-        var names = iwBook.sheets.map(function(x){ return x.name; });
-        var sel = $('iwSheet'); sel.innerHTML = '';
-        names.forEach(function(n){ var o = document.createElement('option'); o.value = n; o.textContent = n; sel.appendChild(o); });
-        var best = bestSheet(names); sel.value = best;
-        $('iwSheetRow').hidden = names.length < 2;
-        iwBook.fileName = file.name;
-        await importSheet(best, file.name);
-      } else if(/\.(csv|tsv|txt)$/.test(lower)){
-        var buf = await file.arrayBuffer(), txt = new TextDecoder('utf-8').decode(buf);
-        if(txt.indexOf('\ufffd') >= 0) txt = new TextDecoder('windows-1252').decode(buf);
-        iwBook = {rows:parseCSV(txt), sheets:[{name:'(arquivo)'}], fileName:file.name};
-        await importSheet('(arquivo)', file.name);
-      } else if(/\.xls$/.test(lower)){
-        throw new Error('Arquivos .xls antigos não são lidos. Salve como .xlsx (ou .csv) e tente de novo.');
-      } else throw new Error('Use um arquivo .xlsx ou .csv.');
-    } catch(e){
-      $('iwMsg').textContent = 'Não consegui importar: ' + (e && e.message ? e.message : 'erro desconhecido') + '.';
+    var resumo = 'Importadas ' + c.rows.length + ' confirmações (' + Object.keys(cnt).sort().map(function(k){ return k + ': ' + cnt[k]; }).join(', ') + ')'
+      + (c.skipped ? '; ' + c.skipped + ' linha(s) sem confirmação ignorada(s)' : '')
+      + (c.dup ? '; ' + c.dup + ' repetida(s) ignorada(s)' : '');
+    if(res.ok){
+      $('iwMsg').textContent = resumo + ' — salvo na nuvem para todos.';
+      showToast('Base do IW49 salva na nuvem (' + c.rows.length + ' confirmações)!');
+    } else {
+      $('iwMsg').textContent = resumo + ' — salvo só neste navegador (' + res.reason + ').';
     }
+    return true;
   }
-
   function r2(n){ return Math.round(n * 100) / 100; }
 
   function confsFor(key){
@@ -4610,12 +4599,61 @@ function sanitizeForFirestore(val){
     if(t === 'INPUT' || t === 'TEXTAREA' || t === 'SELECT') return;
     select(null);
   });
-  $('iwFile').addEventListener('change', function(e){ var f = e.target.files && e.target.files[0]; if(f) handleIwFile(f); e.target.value = ''; });
-  $('iwSheet').addEventListener('change', function(e){
-    if(!iwBook) return;
-    importSheet(e.target.value, iwBook.fileName).catch(function(err){ $('iwMsg').textContent = 'Não consegui importar: ' + (err && err.message ? err.message : 'erro') + '.'; });
+ 
+$('iwPasteBtn').addEventListener('click', async function(){
+    if(readOnly){ showToast('Libere a edição com a senha para colar a base.'); return; }
+    var pasted = '';
+    try {
+      if(navigator.clipboard && navigator.clipboard.readText){
+        pasted = await navigator.clipboard.readText();
+      }
+    } catch(e){ pasted = ''; }
+    if(pasted && pasted.trim()){
+      $('iwPasteBox').value = pasted;
+      try {
+        await applyPastedIwText(pasted);
+      } catch(err){
+        $('iwMsg').textContent = 'Não consegui ler o que foi copiado: ' + (err && err.message ? err.message : 'erro') + '.';
+      }
+      return;
+    }
+    $('iwPasteModalText').value = $('iwPasteBox').value || '';
+    $('iwPasteModalMsg').textContent = '';
+    if(!$('iwPasteDlg').open) $('iwPasteDlg').showModal();
+    setTimeout(function(){ try { $('iwPasteModalText').focus(); } catch(e){} }, 30);
+  });
+  $('iwApplyPasteBtn').addEventListener('click', async function(){
+    try {
+      await applyPastedIwText($('iwPasteBox').value);
+    } catch(err){
+      $('iwMsg').textContent = 'Não consegui importar: ' + (err && err.message ? err.message : 'erro') + '.';
+    }
+  });
+  $('iwPasteCancel').addEventListener('click', function(){ $('iwPasteDlg').close(); });
+  $('iwPasteDlg').addEventListener('keydown', function(e){
+    if(e.key === 'Escape'){ e.preventDefault(); $('iwPasteDlg').close(); }
+  });
+  $('iwPasteForm').addEventListener('submit', async function(e){
+    e.preventDefault();
+    var txt = $('iwPasteModalText').value;
+    try {
+      var ok = await applyPastedIwText(txt);
+      if(ok){
+        $('iwPasteBox').value = txt;
+        $('iwPasteDlg').close();
+      }
+    } catch(err){
+      $('iwPasteModalMsg').style.color = 'var(--danger)';
+      $('iwPasteModalMsg').textContent = err && err.message ? err.message : 'Erro ao ler os dados.';
+    }
   });
   $('embMap').addEventListener('change', function(e){
+    if(readOnly) return;
+    var m = parseEmbText(e.target.value);
+    state.embMap = Object.keys(m).length ? m : Object.assign({}, EMB_DEFAULT);
+    renderIwInfo();
+    refresh();
+  });
     if(readOnly) return;
     var m = parseEmbText(e.target.value);
     state.embMap = Object.keys(m).length ? m : Object.assign({}, EMB_DEFAULT);
