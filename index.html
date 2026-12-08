@@ -38,6 +38,11 @@ html{scroll-padding-top:env(safe-area-inset-top,0px)}
 *,*::before,*::after{box-sizing:border-box}
 [hidden]{display:none!important}
 .ro .edit-only{display:none!important}
+.ro .panel-left{display:none!important}
+@media (min-width:981px){.ro .app{grid-template-columns:minmax(0,1fr) 300px}}
+.tophdr-row{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+input[type=password]{flex:1;min-width:0;padding:8px 10px;border:1px solid var(--line);border-radius:8px;background:var(--surface);color:var(--ink);font:inherit;font-size:16px}
+input[type=password]:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
 body{margin:0;background:var(--bg);color:var(--ink);font:400 15px/1.45 "Figtree",system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
 .wrap{max-width:1760px;margin:0 auto;padding:16px}
 .tophdr{padding:14px 18px;background:var(--surface);border:1px solid var(--line);border-radius:12px;box-shadow:var(--shadow)}
@@ -318,10 +323,33 @@ input[type=date]:disabled{opacity:.7}
 <body>
 <div class="wrap">
   <header class="tophdr">
-    <h1>MAPA DE ALOCAÇÃO PRODUÇÃO</h1>
-    <p>Monte o planejado de cada dia e acompanhe o HH e as confirmações.</p>
-    <p class="sync" id="sync" role="status"></p>
+    <div class="tophdr-row">
+      <div>
+        <h1>MAPA DE ALOCAÇÃO PRODUÇÃO</h1>
+        <p>Monte o planejado de cada dia e acompanhe o HH e as confirmações.</p>
+        <p class="sync" id="sync" role="status"></p>
+      </div>
+      <div>
+        <button class="btn primary" id="authBtn" type="button">🔒 Liberar edição</button>
+      </div>
+    </div>
   </header>
+
+  <dialog id="loginDlg" class="dlg">
+    <form method="dialog" id="loginForm">
+      <h2>Liberar edição</h2>
+      <p>Digite a senha para habilitar alterações no mapa.</p>
+      <label class="lb" for="loginPass">Senha</label>
+      <div class="field">
+        <input type="password" id="loginPass" placeholder="Digite a senha…" autocomplete="current-password">
+      </div>
+      <p class="msg" id="loginMsg"></p>
+      <div class="btns" style="flex-direction:row">
+        <button class="btn" id="loginCancel" type="button">Cancelar</button>
+        <button class="btn primary" id="loginSubmit" type="submit">Entrar</button>
+      </div>
+    </form>
+  </dialog>
 
   <div class="app">
     <aside class="panel panel-left">
@@ -1067,26 +1095,37 @@ function sanitizeForFirestore(val){
     return out;
   }
 
+  var EDITOR_EMAIL = 'construcao@ws.com';
+  readOnly = true;
+  var clientId = newId('cl'), lastSavedRev = '', cloudLoaded = false, initialSyncDone = false, unsubMapa = null, lastAuthUid = '';
+
   var persistTimer = null;
   function persist(){
     try { saveDay(); } catch(e){}
-    if(applyingRemote) return;
+    if(applyingRemote || readOnly) return;
     trackHistory();
     if(shared){ scheduleRemote(); return; }
     clearTimeout(persistTimer);
     persistTimer = setTimeout(function(){
+      if(readOnly) return;
       try { localStorage.setItem(KEY, JSON.stringify({state:state})); } catch(e){}
-      if(fbDb && fbAuth && fbAuth.currentUser){
+      if(fbDb && fbAuth && fbAuth.currentUser && !fbAuth.currentUser.isAnonymous && cloudLoaded){
         try {
           if(typeof archiveOldWeeksAndKeepThreeWeeks === 'function'){
             archiveOldWeeksAndKeepThreeWeeks(false);
           }
           var cleanState = sanitizeForFirestore(state);
+          var rev = newId('rev');
+          lastSavedRev = rev;
           fbDb.collection('mapa').doc('estado_atual').set({
             state: cleanState,
-            atualizadoEm: new Date()
+            rev: rev,
+            clientId: clientId,
+            atualizadoEm: new Date(),
+            atualizadoPor: fbAuth.currentUser.email || ''
           }).catch(function(erro){
             console.error('Erro ao salvar na nuvem:', erro);
+            showToast('Erro ao salvar na nuvem: verifique sua permissão ou conexão.');
           });
         } catch(err){
           console.error('Erro ao preparar dados para o Firestore:', err);
@@ -1122,8 +1161,13 @@ function sanitizeForFirestore(val){
 
   function setSync(extra){
     var t;
+    var isEditor = !!(fbAuth && fbAuth.currentUser && !fbAuth.currentUser.isAnonymous);
     if(fbDb){
-      t = 'Firebase conectado: alterações sincronizadas em tempo real.' + (extra ? ' ' + extra : '');
+      if(isEditor){
+        t = 'Modo edição liberado: alterações sincronizadas em tempo real.' + (extra ? ' ' + extra : '');
+      } else {
+        t = 'Modo visualização (somente leitura): sincronizado em tempo real.' + (extra ? ' ' + extra : '');
+      }
     } else if(!shared) t = 'Modo local: os dados ficam só neste navegador.';
     else if(readOnly) t = 'Modo leitura: você vê o que está salvo, mas não pode editar.';
     else t = 'Compartilhado: as alterações são salvas para todos que abrem este link.' + (extra ? ' ' + extra : '');
@@ -1131,6 +1175,11 @@ function sanitizeForFirestore(val){
     document.body.classList.toggle('ro', readOnly);
     $('hhIn').disabled = readOnly;
     $('newDateIn').disabled = readOnly;
+    var ab = $('authBtn');
+    if(ab){
+      ab.textContent = isEditor ? '🔓 Sair da edição' : '🔒 Liberar edição';
+      ab.classList.toggle('primary', !isEditor);
+    }
   }
   function scheduleRemote(){
     if(!shared || readOnly || !remoteReady || !dbDoc) return;
@@ -1168,7 +1217,8 @@ function sanitizeForFirestore(val){
     ['schemaVersion','sectors','funcSectors','people','places','activities','zTop','nextColor','days','dayKeys','hh','off','hidden','weekStart','embMap','prog','progSolda','obs'].forEach(function(k){
       if(sh && sh[k] !== undefined) next[k] = sh[k];
     });
-    next.day = (next.dayKeys.indexOf(day) >= 0) ? day : (next.dayKeys[0] || '');
+    var fallbackDay = (sh && sh.day && next.dayKeys.indexOf(sh.day) >= 0) ? sh.day : (next.dayKeys[0] || '');
+    next.day = (next.dayKeys.indexOf(day) >= 0) ? day : fallbackDay;
     next.mode = 'plan';
     state = next;
     normalize();
@@ -1200,7 +1250,89 @@ function sanitizeForFirestore(val){
     applyShared(sh);
     setSync();
   }
+  function setupAuthUi(){
+    var ab = $('authBtn'), dlg = $('loginDlg'), form = $('loginForm'), cancel = $('loginCancel');
+    if(!ab || !dlg || ab.dataset.bound) return;
+    ab.dataset.bound = '1';
+    ab.addEventListener('click', function(){
+      if(!fbAuth) return;
+      var isEditor = !!(fbAuth.currentUser && !fbAuth.currentUser.isAnonymous);
+      if(isEditor){
+        if(unsubMapa){ unsubMapa(); unsubMapa = null; }
+        initialSyncDone = false;
+        lastAuthUid = '';
+        readOnly = true;
+        select(null);
+        setSync();
+        fbAuth.signOut().then(function(){
+          showToast('Você saiu do modo edição.');
+        });
+      } else {
+        $('loginPass').value = '';
+        $('loginMsg').textContent = '';
+        if(!dlg.open) dlg.showModal();
+        setTimeout(function(){ try { $('loginPass').focus(); } catch(e){} }, 30);
+      }
+    });
+    cancel.addEventListener('click', function(){ dlg.close(); });
+    form.addEventListener('submit', function(e){
+      e.preventDefault();
+      if(!fbAuth) return;
+      var pass = $('loginPass').value;
+      if(!pass){
+        $('loginMsg').style.color = 'var(--danger)';
+        $('loginMsg').textContent = 'Digite a senha.';
+        return;
+      }
+      var btn = $('loginSubmit');
+      btn.disabled = true;
+      $('loginMsg').style.color = 'var(--muted)';
+      $('loginMsg').textContent = 'Verificando senha…';
+      fbAuth.signInWithEmailAndPassword(EDITOR_EMAIL.trim(), pass).then(function(){
+        btn.disabled = false;
+        $('loginPass').value = '';
+        $('loginMsg').textContent = '';
+        dlg.close();
+        showToast('Modo edição liberado!');
+      }).catch(function(err){
+        btn.disabled = false;
+        $('loginMsg').style.color = 'var(--danger)';
+        var code = (err && err.code) || '';
+        if(code === 'auth/wrong-password' || code === 'auth/invalid-credential'){
+          $('loginMsg').textContent = 'Senha incorreta (ou e-mail do código diferente do Firebase).';
+        } else if(code === 'auth/user-not-found' || code === 'auth/invalid-email'){
+          $('loginMsg').textContent = 'E-mail não encontrado no Firebase. Confira o EDITOR_EMAIL no código.';
+        } else if(code === 'auth/too-many-requests'){
+          $('loginMsg').textContent = 'Muitas tentativas. Aguarde alguns minutos e tente de novo.';
+        } else {
+          $('loginMsg').textContent = 'Erro ao entrar: ' + (err && err.message ? err.message : 'tente novamente.');
+        }
+      });
+    });
+  }
+  function startRealtimeSync(){
+    if(!fbDb || unsubMapa) return;
+    unsubMapa = fbDb.collection('mapa').doc('estado_atual').onSnapshot(function(doc){
+      cloudLoaded = true;
+      if(!doc.exists || applyingRemote || drag) return;
+      var data = doc.data() || {};
+      if(!data.state) return;
+      if(data.rev && data.rev === lastSavedRev){
+        initialSyncDone = true;
+        return;
+      }
+      var firstLoad = !initialSyncDone;
+      initialSyncDone = true;
+      applyShared(data.state, false);
+      try { localStorage.setItem(KEY, JSON.stringify({state:state})); } catch(e){}
+      if(!firstLoad) showToast('Mapa atualizado em tempo real!');
+    }, function(erro){
+      console.error('Erro na leitura em tempo real:', erro);
+      if(unsubMapa){ unsubMapa(); unsubMapa = null; }
+    });
+  }
   function initFirebase(){
+    setupAuthUi();
     if(!window.firebase) return;
     var firebaseConfig = {
       apiKey: "AIzaSyBJGKYgR54Qa3Lt8SgC2ailQjmAog8WQws",
@@ -1214,19 +1346,28 @@ function sanitizeForFirestore(val){
     fbDb = firebase.firestore();
     fbAuth = firebase.auth();
     setSync('Conectando…');
-    fbAuth.signInAnonymously().then(function(){
+    fbAuth.onAuthStateChanged(function(user){
+      if(!user){
+        readOnly = true;
+        select(null);
+        setSync('Conectando…');
+        fbAuth.signInAnonymously().catch(function(error){
+          console.error('Erro de login anônimo:', error);
+          setSync('(sem conexão com a nuvem)');
+        });
+        return;
+      }
+      if(unsubMapa && lastAuthUid && lastAuthUid !== user.uid){
+        unsubMapa();
+        unsubMapa = null;
+        initialSyncDone = false;
+      }
+      lastAuthUid = user.uid;
+      readOnly = !!user.isAnonymous;
+      if(readOnly && selected) select(null);
+      else renderSelection();
       setSync();
-      fbDb.collection('mapa').doc('estado_atual').onSnapshot(function(doc){
-        if(!doc.exists || applyingRemote || drag) return;
-        var data = doc.data() || {};
-        if(!data.state) return;
-        if(JSON.stringify(data.state) === JSON.stringify(state)) return;
-        applyShared(data.state, false);
-        showToast('Mapa atualizado em tempo real!');
-      });
-    }).catch(function(error){
-      console.error('Erro de login anônimo:', error);
-      setSync('(sem login na nuvem; usando local)');
+      startRealtimeSync();
     });
   }
   async function initShared(){
