@@ -330,15 +330,19 @@ input[type=date]:disabled{opacity:.7}
         <p class="sync" id="sync" role="status"></p>
       </div>
       <div>
-        <button class="btn primary" id="authBtn" type="button">🔒 Liberar edição</button>
+<button class="btn primary" id="authBtn" type="button">🔒 Entrar</button>
       </div>
     </div>
   </header>
 
   <dialog id="loginDlg" class="dlg">
     <form method="dialog" id="loginForm">
-      <h2>Liberar edição</h2>
-      <p>Digite a senha para habilitar alterações no mapa.</p>
+      <h2>Acesso ao Mapa</h2>
+      <p>Escolha o tipo de acesso e digite a senha correspondente.</p>
+      <div class="opts">
+        <label><input type="radio" name="loginRole" value="viewer" checked> Visualização (Gestão)</label>
+        <label><input type="radio" name="loginRole" value="editor"> Edição completa</label>
+      </div>
       <label class="lb" for="loginPass">Senha</label>
       <div class="field">
         <input type="password" id="loginPass" placeholder="Digite a senha…" autocomplete="current-password">
@@ -577,8 +581,8 @@ input[type=date]:disabled{opacity:.7}
       </section>
 
       <section>
-        <h2>Google Planilhas, imagem e backup</h2>
-        <div class="btns" style="margin-bottom:10px">
+        <h2>Imagem e exportação</h2>
+        <div class="btns edit-only" style="margin-bottom:10px">
           <button class="btn primary block" id="sheetsBtn" type="button">Copiar tabela para o Google Planilhas</button>
         </div>
         <label class="lb" for="imgRes" style="margin-top:10px">Imagem do dia aberto (16:9)</label>
@@ -593,20 +597,21 @@ input[type=date]:disabled{opacity:.7}
           <img id="imgPrev" alt="Imagem do dia aberto">
           <p class="msg">Se o download não iniciar automaticamente, clique com o botão direito na imagem (ou toque e segure) e salve.</p>
         </div>
-        <label class="lb" style="margin-top:12px">Backup no Google Drive</label>
-        <p class="msg" style="margin-top:0;margin-bottom:10px">Salve ou restaure um arquivo .json para guardar backup no Google Drive quando necessário.</p>
-        <div class="btns">
-          <button class="btn block" id="jsonExportBtn" type="button">Exportar backup (.json)</button>
-          <button class="btn block edit-only" id="jsonImportBtn" type="button">Importar backup (.json)</button>
-          <input type="file" id="jsonImportFile" accept=".json,application/json" hidden>
+        <div class="edit-only">
+          <label class="lb" style="margin-top:12px">Backup no Google Drive</label>
+          <p class="msg" style="margin-top:0;margin-bottom:10px">Salve ou restaure um arquivo .json para guardar backup no Google Drive quando necessário.</p>
+          <div class="btns">
+            <button class="btn block" id="jsonExportBtn" type="button">Exportar backup (.json)</button>
+            <button class="btn block" id="jsonImportBtn" type="button">Importar backup (.json)</button>
+            <input type="file" id="jsonImportFile" accept=".json,application/json" hidden>
+          </div>
         </div>
         <p class="msg" id="msg" role="status" aria-live="polite"></p>
-        <div id="fallback" hidden>
+        <div id="fallback" class="edit-only" hidden>
           <textarea id="fbText" readonly aria-label="Tabela para copiar"></textarea>
           <button class="btn block" id="copyBtn" type="button" style="margin-top:8px">Copiar tabela</button>
         </div>
       </section>
-
       <section class="edit-only">
         <button class="btn danger block" id="clearBtn" type="button">Limpar tudo</button>
       </section>
@@ -1111,9 +1116,33 @@ function sanitizeForFirestore(val){
     return out;
   }
 
-  var EDITOR_EMAIL = 'construcao@ws.com';
+var EDITOR_EMAIL = 'construcao@ws.com';
+  var VIEWER_EMAIL = 'leitura@ws.com';
   readOnly = true;
   var clientId = newId('cl'), lastSavedRev = '', cloudLoaded = false, initialSyncDone = false, unsubMapa = null, lastAuthUid = '';
+  function isEditorUser(user){
+    return !!(user && String(user.email || '').toLowerCase() === EDITOR_EMAIL);
+  }
+  function isAllowedUser(user){
+    var em = String((user && user.email) || '').toLowerCase();
+    return em === EDITOR_EMAIL || em === VIEWER_EMAIL;
+  }
+  function clearBoardForLockedState(){
+    if(unsubMapa){ unsubMapa(); unsubMapa = null; }
+    if(unsubIwMeta){ unsubIwMeta(); unsubIwMeta = null; }
+    initialSyncDone = false;
+    cloudLoaded = false;
+    lastAuthUid = '';
+    readOnly = true;
+    state = freshState();
+    normalize();
+    catalog = null; catIdx = {};
+    selected = null; multi = {};
+    try { localStorage.removeItem(KEY); localStorage.removeItem(CATKEY); localStorage.removeItem(CAT_VER_KEY); } catch(e){}
+    renderIwInfo();
+    syncHH();
+    render();
+  }
 
   var persistTimer = null;
   function persist(){
@@ -1125,7 +1154,7 @@ function sanitizeForFirestore(val){
     persistTimer = setTimeout(function(){
       if(readOnly) return;
       try { localStorage.setItem(KEY, JSON.stringify({state:state})); } catch(e){}
-      if(fbDb && fbAuth && fbAuth.currentUser && !fbAuth.currentUser.isAnonymous && cloudLoaded){
+      if(fbDb && fbAuth && isEditorUser(fbAuth.currentUser) && cloudLoaded){
         try {
           if(typeof archiveOldWeeksAndKeepThreeWeeks === 'function'){
             archiveOldWeeksAndKeepThreeWeeks(false);
@@ -1177,12 +1206,16 @@ function sanitizeForFirestore(val){
 
   function setSync(extra){
     var t;
-    var isEditor = !!(fbAuth && fbAuth.currentUser && !fbAuth.currentUser.isAnonymous);
+    var user = fbAuth && fbAuth.currentUser;
+    var isEditor = isEditorUser(user);
+    var isViewer = !!(user && !isEditor && isAllowedUser(user));
     if(fbDb){
       if(isEditor){
         t = 'Modo edição liberado: alterações sincronizadas em tempo real.' + (extra ? ' ' + extra : '');
+      } else if(isViewer){
+        t = 'Modo visualização (Gestão): sincronizado em tempo real.' + (extra ? ' ' + extra : '');
       } else {
-        t = 'Modo visualização (somente leitura): sincronizado em tempo real.' + (extra ? ' ' + extra : '');
+        t = 'Acesso bloqueado: clique em "Entrar" e digite a senha.' + (extra ? ' ' + extra : '');
       }
     } else if(!shared) t = 'Modo local: os dados ficam só neste navegador.';
     else if(readOnly) t = 'Modo leitura: você vê o que está salvo, mas não pode editar.';
@@ -1193,8 +1226,8 @@ function sanitizeForFirestore(val){
     $('newDateIn').disabled = readOnly;
     var ab = $('authBtn');
     if(ab){
-      ab.textContent = isEditor ? '🔓 Sair da edição' : '🔒 Liberar edição';
-      ab.classList.toggle('primary', !isEditor);
+      ab.textContent = (isEditor || isViewer) ? '🔓 Sair' : '🔒 Entrar';
+      ab.classList.toggle('primary', !(isEditor || isViewer));
     }
   }
   function scheduleRemote(){
@@ -1266,28 +1299,32 @@ function sanitizeForFirestore(val){
     applyShared(sh);
     setSync();
   }
+  function openLoginModal(defaultRole){
+    var dlg = $('loginDlg');
+    if(!dlg) return;
+    var roleRadio = document.querySelector('#loginDlg input[name="loginRole"][value="' + (defaultRole || 'viewer') + '"]');
+    if(roleRadio) roleRadio.checked = true;
+    $('loginPass').value = '';
+    $('loginMsg').textContent = '';
+    if(!dlg.open) dlg.showModal();
+    setTimeout(function(){ try { $('loginPass').focus(); } catch(e){} }, 30);
+  }
   function setupAuthUi(){
     var ab = $('authBtn'), dlg = $('loginDlg'), form = $('loginForm'), cancel = $('loginCancel');
     if(!ab || !dlg || ab.dataset.bound) return;
     ab.dataset.bound = '1';
     ab.addEventListener('click', function(){
       if(!fbAuth) return;
-      var isEditor = !!(fbAuth.currentUser && !fbAuth.currentUser.isAnonymous);
-      if(isEditor){
-        if(unsubMapa){ unsubMapa(); unsubMapa = null; }
-        initialSyncDone = false;
-        lastAuthUid = '';
-        readOnly = true;
-        select(null);
+      var logged = isAllowedUser(fbAuth.currentUser);
+      if(logged){
+        clearBoardForLockedState();
         setSync();
         fbAuth.signOut().then(function(){
-          showToast('Você saiu do modo edição.');
+          showToast('Sessão encerrada.');
+          openLoginModal('viewer');
         });
       } else {
-        $('loginPass').value = '';
-        $('loginMsg').textContent = '';
-        if(!dlg.open) dlg.showModal();
-        setTimeout(function(){ try { $('loginPass').focus(); } catch(e){} }, 30);
+        openLoginModal('viewer');
       }
     });
     cancel.addEventListener('click', function(){ dlg.close(); });
@@ -1300,24 +1337,27 @@ function sanitizeForFirestore(val){
         $('loginMsg').textContent = 'Digite a senha.';
         return;
       }
+      var picked = document.querySelector('#loginDlg input[name="loginRole"]:checked');
+      var role = picked ? picked.value : 'viewer';
+      var email = (role === 'editor') ? EDITOR_EMAIL : VIEWER_EMAIL;
       var btn = $('loginSubmit');
       btn.disabled = true;
       $('loginMsg').style.color = 'var(--muted)';
       $('loginMsg').textContent = 'Verificando senha…';
-      fbAuth.signInWithEmailAndPassword(EDITOR_EMAIL.trim(), pass).then(function(){
+      fbAuth.signInWithEmailAndPassword(email, pass).then(function(){
         btn.disabled = false;
         $('loginPass').value = '';
         $('loginMsg').textContent = '';
         dlg.close();
-        showToast('Modo edição liberado!');
+        showToast(role === 'editor' ? 'Modo edição liberado!' : 'Modo visualização liberado!');
       }).catch(function(err){
         btn.disabled = false;
         $('loginMsg').style.color = 'var(--danger)';
         var code = (err && err.code) || '';
         if(code === 'auth/wrong-password' || code === 'auth/invalid-credential'){
-          $('loginMsg').textContent = 'Senha incorreta (ou e-mail do código diferente do Firebase).';
+          $('loginMsg').textContent = 'Senha incorreta para este perfil.';
         } else if(code === 'auth/user-not-found' || code === 'auth/invalid-email'){
-          $('loginMsg').textContent = 'E-mail não encontrado no Firebase. Confira o EDITOR_EMAIL no código.';
+          $('loginMsg').textContent = 'Conta não encontrada no Firebase (' + email + ').';
         } else if(code === 'auth/too-many-requests'){
           $('loginMsg').textContent = 'Muitas tentativas. Aguarde alguns minutos e tente de novo.';
         } else {
@@ -1340,6 +1380,9 @@ function sanitizeForFirestore(val){
       var firstLoad = !initialSyncDone;
       initialSyncDone = true;
       applyShared(data.state, false);
+      if(!readOnly && archiveOldWeeksAndKeepThreeWeeks(true)){
+        persist();
+      }
       try { localStorage.setItem(KEY, JSON.stringify({state:state})); } catch(e){}
       if(!firstLoad) showToast('Mapa atualizado em tempo real!');
     }, function(erro){
@@ -1358,6 +1401,32 @@ function sanitizeForFirestore(val){
       messagingSenderId: "706491024986",
       appId: "1:706491024986:web:42eebcc0223c3196953a63"
     };
+    if(!firebase.apps.length) firebase.initializeApp(firebaseConfig);
+    fbDb = firebase.firestore();
+    fbAuth = firebase.auth();
+    setSync('Verificando acesso…');
+    fbAuth.onAuthStateChanged(function(user){
+      if(!user || !isAllowedUser(user)){
+        clearBoardForLockedState();
+        setSync();
+        if(user){ fbAuth.signOut(); return; }
+        openLoginModal('viewer');
+        return;
+      }
+      if(unsubMapa && lastAuthUid && lastAuthUid !== user.uid){
+        unsubMapa();
+        unsubMapa = null;
+        initialSyncDone = false;
+      }
+      lastAuthUid = user.uid;
+      readOnly = !isEditorUser(user);
+      if(readOnly && selected) select(null);
+      else renderSelection();
+      setSync();
+      startRealtimeSync();
+      startIwCloudSync();
+    });
+  }
     if(!firebase.apps.length) firebase.initializeApp(firebaseConfig);
     fbDb = firebase.firestore();
     fbAuth = firebase.auth();
@@ -4267,8 +4336,9 @@ var CATKEY = 'mapa-alocacao-iw49-v1';
     } catch(e){}
     fallback();
   }
-  function openExportDialog(){
-    saveDay();
+    function openExportDialog(){
+  if(readOnly) return;
+  saveDay();
     if(!DAYS.length){ msg('Adicione pelo menos uma data antes de exportar.'); return; }
     $('exportStart').value = DAYS[0].k;
     $('exportEnd').value = DAYS[DAYS.length - 1].k;
@@ -5050,8 +5120,9 @@ $('iwPasteBtn').addEventListener('click', async function(){
   }
 
   /* ---------- backup (.json) para Google Drive ---------- */
-  function jsonExport(){
-    try {
+ function jsonExport(){
+  if(readOnly) return;
+  try {
       saveDay();
       var txt = JSON.stringify({state: state}, null, 2);
       var name = 'mapa-alocacao-backup-' + new Date().toISOString().slice(0, 10) + '.json';
