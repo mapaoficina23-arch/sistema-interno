@@ -1427,35 +1427,6 @@ var EDITOR_EMAIL = 'construcao@ws.com';
       startIwCloudSync();
     });
   }
-    if(!firebase.apps.length) firebase.initializeApp(firebaseConfig);
-    fbDb = firebase.firestore();
-    fbAuth = firebase.auth();
-    setSync('Conectando…');
-    fbAuth.onAuthStateChanged(function(user){
-      if(!user){
-        readOnly = true;
-        select(null);
-        setSync('Conectando…');
-        fbAuth.signInAnonymously().catch(function(error){
-          console.error('Erro de login anônimo:', error);
-          setSync('(sem conexão com a nuvem)');
-        });
-        return;
-      }
-      if(unsubMapa && lastAuthUid && lastAuthUid !== user.uid){
-        unsubMapa();
-        unsubMapa = null;
-        initialSyncDone = false;
-      }
-      lastAuthUid = user.uid;
-      readOnly = !!user.isAnonymous;
-      if(readOnly && selected) select(null);
-      else renderSelection();
-      setSync();
-      startRealtimeSync();
-      startIwCloudSync();
-    });
-  }
   async function initShared(){
     initFirebase();
     var db = null;
@@ -5275,7 +5246,6 @@ $('iwPasteBtn').addEventListener('click', async function(){
   }
   /* ---------- início ---------- */
   restore();
-  archiveOldWeeksAndKeepThreeWeeks(true);
   loadLocalCatalog();
   renderIwInfo();
   applyZoom();
